@@ -234,7 +234,8 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (req.method === 'GET' && url.pathname === '/health') {
+  // Проверка работоспособности платформой: всегда 200
+  if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
     return send(res, 200, { ok: true, rooms: rooms.size });
   }
 
@@ -245,7 +246,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': MIME['.html'] });
       return fs.createReadStream(f).pipe(res);
     }
-    return send(res, 404, { error: 'Положите game.html рядом с server.js' });
+    return send(res, 200, { ok: true, message: 'Сервер работает. Положите game.html рядом с server.js, чтобы открыть игру' });
   }
 
   send(res, 404, { error: 'Не найдено' });
@@ -263,9 +264,10 @@ setInterval(() => {
   }
 }, HEARTBEAT_MS);
 
-if (require.main === module) {
-  server.listen(PORT, '0.0.0.0', () => console.log(`Сервер кооператива запущен на порту ${PORT}`));
-}
+// Слушаем порт всегда (не важно, как запущен файл), на всех интерфейсах
+server.listen(Number(PORT), '0.0.0.0', () => console.log(`Сервер кооператива запущен на порту ${PORT}`));
+
+process.on('uncaughtException', e => console.error('Ошибка:', e));
 
 module.exports = { server, rooms, BOSS_HP };
-                                   
+      
