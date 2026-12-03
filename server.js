@@ -1,219 +1,271 @@
+// Сервер кооператива «Сага о Торвине».
+// Запуск: node server.js  (нужен Node.js 18+, внешние пакеты не нужны)
+// Транспорт: HTTP + Server-Sent Events (сервер -> клиент) и POST (клиент -> сервер).
+// Сервер авторитетен по боссам: урон и здоровье богов считаются здесь.
+
 const http = require('http');
-const { WebSocketServer } = require('ws');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
-const MAX_GUESTS = 2;
-const MAX_ROOMS = 200;
+const MAX_PLAYERS = 2;
+const ROOM_IDLE_MS = 10 * 60 * 1000;
+const HEARTBEAT_MS = 15000;
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('OK');
-});
-
-const wss = new WebSocketServer({
-  server,
-  maxPayload: 256 * 1024
-});
+// Здоровье богов (синхронизировано с BOSS_STATS_BASE клиента)
+const BOSS_HP = {
+  war: 1150, shadow: 1350, fire: 1550, ice: 1750, thunder: 1950, fallen: 2500,
+  zeus: 2600, hercules: 2300, achilles: 2200, helios: 2100, thor: 2150,
+  odin: 2450, loki: 2000
+};
 
 const rooms = new Map();
-const lobby = new Set();
 
-const send = (ws, o) => {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify(o));
+const makeId = (n = 6) => crypto.randomBytes(n).toString('base64url').slice(0, n);
+// Код комнаты: 5 заглавных букв и цифр без похожих символов (удобно вводить)
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const makeRoomCode = () => {
+  let c = '';
+  const b = crypto.randomBytes(5);
+  for (let i = 0; i < 5; i++) c += ROOM_ALPHABET[b[i] % ROOM_ALPHABET.length];
+  return c;
 };
 
-const clean = (s, n) =>
-  String(s || '').replace(/[<>]/g, '').trim().slice(0, n) || 'Игрок';
-
-const newId = () => {
-  let id;
-  do {
-    id = String(100000 + Math.floor(Math.random() * 900000));
-  } while (rooms.has(id));
-  return id;
-};
-
-const names = r => r.joiners.map(j => j.name);
-
-function list() {
-  return [...rooms.values()].map(r => ({
-    id: r.id,
-    name: r.name,
-    mode: r.mode,
-    host: r.host.name,
-    seats: r.joiners.length,
-    max: MAX_GUESTS,
-    started: r.started
-  }));
+function newRoom() {
+  return {
+    id: makeRoomCode(),
+    players: new Map(),      // playerId -> {id,name,token,state,res,lastSeen,slot}
+    bosses: {},              // godType -> {hp,maxHp,defeated,fightersHit}
+    activeBoss: null,        // godType текущего боя
+    createdAt: Date.now(),
+    lastActivity: Date.now(),
+    seq: 0
+  };
 }
 
-let listTimer = null;
-function pushList() {
-  if (listTimer) return;
-  listTimer = setTimeout(() => {
-    listTimer = null;
-    if (!lobby.size) return;
-    const payload = JSON.stringify({ t: 'rooms', rooms: list() });
-    for (const ws of lobby) {
-      if (ws.readyState === 1) ws.send(payload);
-    }
-  }, 50);
+function broadcast(room, type, data, exceptId = null) {
+  room.seq++;
+  const payload = `id: ${room.seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const p of room.players.values()) {
+    if (p.id === exceptId || !p.res) continue;
+    try { p.res.write(payload); } catch (_) {}
+  }
+  room.lastActivity = Date.now();
 }
 
-function leave(ws) {
-  const r = ws.room;
-  if (!r) return;
-  ws.room = null;
+function publicPlayers(room) {
+  return [...room.players.values()].map(p => ({ id: p.id, name: p.name, slot: p.slot, state: p.state || null }));
+}
 
-  if (ws.role === 'host') {
-    for (const j of r.joiners) {
-      send(j.ws, { t: 'closed' });
-      j.ws.room = null;
-      j.ws.role = null;
-      lobby.add(j.ws);
-    }
-    rooms.delete(r.id);
-  } else {
-    const idx = r.joiners.findIndex(j => j.ws === ws);
-    if (idx >= 0) r.joiners.splice(idx, 1);
-    send(r.host.ws, {
-      t: 'peerLeft',
-      idx,
-      seats: r.joiners.length,
-      names: names(r)
+function getRoom(id) { return rooms.get(id); }
+
+function auth(room, body) {
+  const p = room && room.players.get(body.player);
+  if (!p || p.token !== body.token) return null;
+  p.lastSeen = Date.now();
+  return p;
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', c => {
+      data += c;
+      if (data.length > limit) { reject(new Error('too large')); req.destroy(); }
     });
-    if (idx === 0 && r.joiners.length) {
-      send(r.joiners[0].ws, { t: 'promote', mode: r.mode });
-      send(r.host.ws, {
-        t: 'peer',
-        seats: r.joiners.length,
-        names: names(r)
-      });
-    }
-    if (!r.joiners.length) r.started = false;
-  }
-  ws.role = null;
-  pushList();
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
 }
 
-wss.on('connection', ws => {
-  ws.isAlive = true;
-  ws.room = null;
-  ws.role = null;
-  ws.lastGameMsg = 0;
+function send(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+  res.end(JSON.stringify(obj));
+}
 
-  lobby.add(ws);
-  send(ws, { t: 'rooms', rooms: list() });
+function leave(room, playerId) {
+  const p = room.players.get(playerId);
+  if (!p) return;
+  if (p.res) { try { p.res.end(); } catch (_) {} }
+  room.players.delete(playerId);
+  broadcast(room, 'playerLeft', { id: playerId });
+  if (room.players.size === 0) rooms.delete(room.id);
+}
 
-  ws.on('pong', () => {
-    ws.isAlive = true;
-  });
+function joinRoom(room, name) {
+  if (room.players.size >= MAX_PLAYERS) return null;
+  const used = new Set([...room.players.values()].map(p => p.slot));
+  const slot = used.has(1) ? 2 : 1;
+  const p = {
+    id: makeId(8), name: String(name || 'Торвин').slice(0, 16), token: makeId(16),
+    state: null, res: null, lastSeen: Date.now(), slot
+  };
+  room.players.set(p.id, p);
+  broadcast(room, 'playerJoined', { id: p.id, name: p.name, slot: p.slot });
+  return p;
+}
 
-  ws.on('error', () => {});
-
-  ws.on('message', raw => {
-    let m;
-    try {
-      m = JSON.parse(raw);
-    } catch {
-      return;
+const routes = {
+  'POST /api/create': async (req, res, body) => {
+    const room = newRoom();
+    rooms.set(room.id, room);
+    const p = joinRoom(room, body.name);
+    send(res, 200, { room: room.id, player: p.id, token: p.token, slot: p.slot });
+  },
+  'POST /api/join': async (req, res, body) => {
+    const room = getRoom(String(body.room || '').toUpperCase());
+    if (!room) return send(res, 404, { error: 'Комната не найдена' });
+    const p = joinRoom(room, body.name);
+    if (!p) return send(res, 409, { error: 'Комната заполнена' });
+    send(res, 200, { room: room.id, player: p.id, token: p.token, slot: p.slot });
+  },
+  'GET /api/events': (req, res, body, url) => {
+    const room = getRoom(url.searchParams.get('room'));
+    const p = room && room.players.get(url.searchParams.get('player'));
+    if (!p || p.token !== url.searchParams.get('token')) return send(res, 403, { error: 'Нет доступа' });
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*'
+    });
+    if (p.res) { try { p.res.end(); } catch (_) {} }
+    p.res = res;
+    p.lastSeen = Date.now();
+    const snap = {
+      you: p.id, slot: p.slot, players: publicPlayers(room),
+      bosses: room.bosses, activeBoss: room.activeBoss
+    };
+    res.write(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+    req.on('close', () => { if (p.res === res) p.res = null; });
+  },
+  'POST /api/state': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    p.state = {
+      x: +body.x || 0, y: +body.y || 0, z: +body.z || 0, face: +body.face || 0,
+      hp: +body.hp || 0, anim: String(body.anim || '').slice(0, 24), t: Date.now()
+    };
+    broadcast(room, 'state', { id: p.id, state: p.state }, p.id);
+    send(res, 200, { ok: true });
+  },
+  // Событие боя: бог начал атаку, игрок прыгнул и т.п. (чисто визуальное, отправляем остальным)
+  'POST /api/event': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    broadcast(room, 'event', { from: p.id, kind: String(body.kind || '').slice(0, 24), data: body.data || null }, p.id);
+    send(res, 200, { ok: true });
+  },
+  // Начало боя с богом: оба игроков должны увидеть одно и то же здоровье
+  'POST /api/boss/start': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    const god = String(body.god || '');
+    if (!(god in BOSS_HP)) return send(res, 400, { error: 'Неизвестный бог' });
+    if (room.bosses[god] && room.bosses[god].defeated) return send(res, 409, { error: 'Бог уже повержен' });
+    if (!room.bosses[god]) room.bosses[god] = { hp: BOSS_HP[god], maxHp: BOSS_HP[god], defeated: false, by: [] };
+    room.activeBoss = god;
+    broadcast(room, 'bossStart', { god, hp: room.bosses[god].hp, maxHp: room.bosses[god].maxHp, by: p.id });
+    send(res, 200, { ok: true });
+  },
+  // Урон по богу. Сервер сам считает здоровье, клиенты не могут его подделать больше чем на MAX_HIT
+  'POST /api/boss/hit': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    const god = String(body.god || '');
+    const b = room.bosses[god];
+    if (!b || b.defeated) return send(res, 409, { error: 'Бой не идёт' });
+    const dmg = Math.max(0, Math.min(400, Math.round(+body.dmg || 0)));
+    b.hp = Math.max(0, b.hp - dmg);
+    if (!b.by.includes(p.id)) b.by.push(p.id);
+    broadcast(room, 'bossHp', { god, hp: b.hp, maxHp: b.maxHp, from: p.id, dmg });
+    if (b.hp <= 0) {
+      b.defeated = true;
+      room.activeBoss = null;
+      broadcast(room, 'bossDown', { god, by: b.by });
     }
-    if (!m || typeof m !== 'object') return;
-
-    const r = ws.room;
-
-    if (r) {
-      if (m.t === 'g') {
-        const now = Date.now();
-        if (now - ws.lastGameMsg < 15) return;
-        ws.lastGameMsg = now;
-
-        const out = JSON.stringify({ t: 'g', d: m.d });
-        if (ws.role === 'host') {
-          for (const j of r.joiners) {
-            if (j.ws.readyState === 1) j.ws.send(out);
-          }
-        } else if (r.host.ws && r.host.ws.readyState === 1) {
-          r.host.ws.send(out);
-        }
-      } else if (m.t === 'leave') {
-        lobby.add(ws);
-        leave(ws);
-        send(ws, { t: 'rooms', rooms: list() });
-      }
-      return;
-    }
-
-    if (m.t === 'create') {
-      if (rooms.size >= MAX_ROOMS) {
-        return send(ws, { t: 'err', msg: 'Сервер занят, попробуйте позже' });
-      }
-      const id = newId();
-      const room = {
-        id,
-        name: clean(m.name, 24),
-        mode: m.mode === 'econ' ? 'econ' : 'tdm',
-        host: { ws, name: clean(m.host, 16) },
-        joiners: [],
-        started: false
-      };
-      rooms.set(id, room);
-      ws.room = room;
-      ws.role = 'host';
-      lobby.delete(ws);
-      send(ws, { t: 'created', id, name: room.name, mode: room.mode });
-      pushList();
-    } else if (m.t === 'join') {
-      const room = rooms.get(String(m.id));
-      if (!room) return send(ws, { t: 'err', msg: 'Комната уже закрыта' });
-      if (room.joiners.length >= MAX_GUESTS) {
-        return send(ws, { t: 'err', msg: 'Мест в комнате нет' });
-      }
-      const j = { ws, name: clean(m.name, 16) };
-      room.joiners.push(j);
-      room.started = true;
-      ws.room = room;
-      ws.role = 'joiner';
-      lobby.delete(ws);
-
-      send(ws, {
-        t: 'joined',
-        id: room.id,
-        room: room.name,
-        mode: room.mode,
-        host: room.host.name,
-        slot: room.joiners.length
-      });
-      send(room.host.ws, {
-        t: 'peer',
-        seats: room.joiners.length,
-        names: names(room)
-      });
-      pushList();
-    } else if (m.t === 'rooms') {
-      send(ws, { t: 'rooms', rooms: list() });
-    }
-  });
-
-  ws.on('close', () => {
-    lobby.delete(ws);
-    leave(ws);
-  });
-});
-
-const interval = setInterval(() => {
-  for (const ws of wss.clients) {
-    if (ws.isAlive === false) {
-      try { ws.terminate(); } catch {}
-      continue;
-    }
-    ws.isAlive = false;
-    try { ws.ping(); } catch {}
+    send(res, 200, { hp: b.hp, defeated: b.defeated });
+  },
+  // Гибель игрока: второй игрок может его поднять (событие)
+  'POST /api/down': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    broadcast(room, 'playerDown', { id: p.id });
+    send(res, 200, { ok: true });
+  },
+  'POST /api/leave': async (req, res, body) => {
+    const room = getRoom(body.room);
+    const p = auth(room, body);
+    if (!p) return send(res, 403, { error: 'Нет доступа' });
+    leave(room, p.id);
+    send(res, 200, { ok: true });
   }
-}, 25000);
+};
 
-wss.on('close', () => clearInterval(interval));
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('Iron Front relay on port ' + PORT);
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const key = `${req.method} ${url.pathname}`;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type'
+    });
+    return res.end();
+  }
+
+  if (routes[key]) {
+    try {
+      const body = req.method === 'POST' ? await readBody(req) : {};
+      return await routes[key](req, res, body, url);
+    } catch (e) {
+      if (!res.headersSent) send(res, 400, { error: 'Некорректный запрос' });
+      return;
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return send(res, 200, { ok: true, rooms: rooms.size });
+  }
+
+  // Раздача игры: положите сюда файл игры рядом с server.js как game.html
+  if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/game.html')) {
+    const f = path.join(__dirname, 'game.html');
+    if (fs.existsSync(f)) {
+      res.writeHead(200, { 'Content-Type': MIME['.html'] });
+      return fs.createReadStream(f).pipe(res);
+    }
+    return send(res, 404, { error: 'Положите game.html рядом с server.js' });
+  }
+
+  send(res, 404, { error: 'Не найдено' });
 });
+
+// Очистка: отключаем «зависших» игроков и пустые комнаты
+setInterval(() => {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    for (const p of [...room.players.values()]) {
+      if (p.res) { try { p.res.write(': ping\n\n'); } catch (_) {} }
+      if (!p.res && now - p.lastSeen > HEARTBEAT_MS * 3) leave(room, p.id);
+    }
+    if (room.players.size === 0 || now - room.lastActivity > ROOM_IDLE_MS) rooms.delete(room.id);
+  }
+}, HEARTBEAT_MS);
+
+if (require.main === module) {
+  server.listen(PORT, '0.0.0.0', () => console.log(`Сервер кооператива запущен на порту ${PORT}`));
+}
+
+module.exports = { server, rooms, BOSS_HP };
+                                   
